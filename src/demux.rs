@@ -1858,15 +1858,7 @@ fn scan_top_level_element(r: &mut dyn ReadSeek, from: u64, end: u64) -> Result<O
         buf.resize(chunk, 0);
         let want = ((end - base) as usize).min(chunk - carry.len());
         r.seek(SeekFrom::Start(base))?;
-        let mut filled = 0usize;
-        while filled < want {
-            match r.read(&mut buf[carry.len() + filled..carry.len() + want]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
+        let filled = read_fully(r, &mut buf[carry.len()..carry.len() + want])?;
         if filled == 0 {
             return Ok(None);
         }
@@ -2112,17 +2104,17 @@ fn vet_cluster_in_window(buf: &[u8], abs: u64, end: u64, tolerate_overrun: bool)
 
 /// Fill `buf` from `r` (retrying `Interrupted`), returning the number of
 /// bytes read; stops early at end of input.
-fn read_fully(r: &mut dyn ReadSeek, buf: &mut [u8]) -> usize {
+fn read_fully(r: &mut dyn ReadSeek, buf: &mut [u8]) -> Result<usize> {
     let mut filled = 0usize;
     while filled < buf.len() {
         match r.read(&mut buf[filled..]) {
             Ok(0) => break,
             Ok(n) => filled += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(error) => return Err(error.into()),
         }
     }
-    filled
+    Ok(filled)
 }
 
 /// Re-vet a candidate at `abs` with a full window read at the candidate
@@ -2136,7 +2128,7 @@ fn vet_cluster_via_reader(
     let want = (end.saturating_sub(abs) as usize).min(PROBE_CHUNK);
     let mut buf = vec![0u8; want];
     r.seek(SeekFrom::Start(abs))?;
-    let n = read_fully(r, &mut buf);
+    let n = read_fully(r, &mut buf)?;
     buf.truncate(n);
     Ok(
         match vet_cluster_in_window(&buf, abs, end, tolerate_overrun) {
@@ -2179,7 +2171,10 @@ fn confirm_cluster_boundary(
         }
     }
     r.seek(SeekFrom::Start(next))?;
-    Ok(successor_ok(read_element_header(&mut *r)))
+    match read_element_header(&mut *r) {
+        Err(e @ Error::Io(_)) => Err(e),
+        header => Ok(successor_ok(header)),
+    }
 }
 
 /// Bisection probe: the first confirmed `Cluster` whose Element ID starts
@@ -2212,6 +2207,20 @@ fn probe_cluster_from(
     if from >= scan_end {
         return Ok(None);
     }
+    if trusted_at == Some(from) {
+        // At an already confirmed boundary the Cluster header and timestamp
+        // usually fit in a short probe. Do not fetch a payload-sized window
+        // just to confirm the same offset a second time.
+        let mut bytes = [0; 64];
+        let want = (end - from).min(bytes.len() as u64) as usize;
+        r.seek(SeekFrom::Start(from))?;
+        let count = read_fully(r, &mut bytes[..want])?;
+        if let WindowVet::Accept(cluster) =
+            vet_cluster_in_window(&bytes[..count], from, end, tolerate_overrun)
+        {
+            return Ok(Some(cluster));
+        }
+    }
     let cluster_id = ids::CLUSTER.to_be_bytes();
     let mut chunk = PROBE_CHUNK;
     let mut base = from;
@@ -2224,7 +2233,7 @@ fn probe_cluster_from(
         buf.resize(carry.len() + want, 0);
         r.seek(SeekFrom::Start(base))?;
         let carry_len = carry.len();
-        let filled = read_fully(r, &mut buf[carry_len..]);
+        let filled = read_fully(r, &mut buf[carry_len..])?;
         if filled == 0 {
             return Ok(None);
         }
@@ -2904,7 +2913,7 @@ fn peek_crc_child(
     }
     let mut head = [0u8; 16];
     let want = len.min(head.len() as u64) as usize;
-    let got = read_fully(r, &mut head[..want]);
+    let got = read_fully(r, &mut head[..want])?;
     r.seek(SeekFrom::Start(body_start))?;
     let head = &head[..got];
     let mut cur = std::io::Cursor::new(head);
@@ -2944,7 +2953,7 @@ fn hash_range(r: &mut dyn ReadSeek, start: u64, end: u64) -> Result<u32> {
     let mut buf = vec![0u8; 64 * 1024];
     while left > 0 {
         let want = left.min(buf.len() as u64) as usize;
-        let got = read_fully(r, &mut buf[..want]);
+        let got = read_fully(r, &mut buf[..want])?;
         crc.update(&buf[..got]);
         left -= got as u64;
         if got < want {
@@ -12483,6 +12492,7 @@ impl MkvDemuxer {
             self.input.seek(SeekFrom::Start(pos))?;
             let child = match read_element_header(&mut *self.input) {
                 Ok(c) => c,
+                Err(e @ Error::Io(_)) if !self.resilient => return Err(e),
                 Err(_) => {
                     self.input.seek(SeekFrom::Start(cluster_head_pos))?;
                     return Ok(());
@@ -12566,6 +12576,7 @@ impl MkvDemuxer {
             self.input.seek(SeekFrom::Start(pos))?;
             let child = match read_element_header(&mut *self.input) {
                 Ok(c) => c,
+                Err(e @ Error::Io(_)) if !self.resilient => return Err(e),
                 Err(_) => {
                     self.input.seek(SeekFrom::Start(cluster_head_pos))?;
                     return Ok(());
@@ -12813,6 +12824,7 @@ impl MkvDemuxer {
             self.input.seek(SeekFrom::Start(pos))?;
             let e = match read_element_header(&mut *self.input) {
                 Ok(e) => e,
+                Err(e @ Error::Io(_)) if !self.resilient => return Err(e),
                 Err(_) => {
                     match scan_top_level_element(
                         &mut *self.input,
@@ -12840,20 +12852,22 @@ impl MkvDemuxer {
                 while self.input.stream_position()? < child_limit {
                     let c = match read_element_header(&mut *self.input) {
                         Ok(c) => c,
+                        Err(e @ Error::Io(_)) if !self.resilient => return Err(e),
                         Err(_) => break,
                     };
                     match c.id {
                         ids::TIMECODE => {
-                            tc = read_uint(&mut *self.input, c.size as usize).ok();
+                            tc = match read_uint(&mut *self.input, c.size as usize) {
+                                Err(e @ Error::Io(_)) if !self.resilient => return Err(e),
+                                result => result.ok(),
+                            };
                             break;
                         }
                         // §5.1.3.1 usage note: Timestamp SHOULD be first,
                         // or second after a CRC-32 — tolerate Position /
                         // PrevSize / SilentTracks in front too.
                         ids::CRC32 | ids::POSITION | ids::PREV_SIZE | ids::SILENT_TRACKS => {
-                            if skip(&mut *self.input, c.size).is_err() {
-                                break;
-                            }
+                            skip(&mut *self.input, c.size)?;
                         }
                         _ => break,
                     }
