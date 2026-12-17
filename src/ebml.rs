@@ -21,6 +21,20 @@ pub const VINT_UNKNOWN_SIZE: u64 = u64::MAX;
 /// bytes consumed. If `keep_marker` is true, the leading 1 bit of the size
 /// prefix is preserved (used for element IDs); otherwise it's stripped.
 pub fn read_vint(r: &mut dyn Read, keep_marker: bool) -> Result<(u64, usize)> {
+    let (value, len) = read_vint_bits(r, keep_marker)?;
+    if !keep_marker && value == (1u64 << (7 * len)) - 1 {
+        return Ok((VINT_UNKNOWN_SIZE, len));
+    }
+    Ok((value, len))
+}
+
+/// Block track numbers and lace sizes are integers, not element sizes.
+/// All payload bits set is a numeric value in these contexts.
+pub(crate) fn read_vint_integer(r: &mut dyn Read) -> Result<(u64, usize)> {
+    read_vint_bits(r, false)
+}
+
+fn read_vint_bits(r: &mut dyn Read, keep_marker: bool) -> Result<(u64, usize)> {
     let mut first = [0u8; 1];
     r.read_exact(&mut first)?;
     let b0 = first[0];
@@ -42,18 +56,6 @@ pub fn read_vint(r: &mut dyn Read, keep_marker: bool) -> Result<(u64, usize)> {
         r.read_exact(&mut buf[..extra])?;
         for &b in &buf[..extra] {
             value = (value << 8) | (b as u64);
-        }
-    }
-    // Detect the "unknown size" sentinel: all-payload-ones value.
-    if !keep_marker && len <= 8 {
-        let payload_bits = (8 - len) as u32 + 8 * extra as u32;
-        let all_ones = if payload_bits >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << payload_bits) - 1
-        };
-        if value == all_ones {
-            return Ok((VINT_UNKNOWN_SIZE, len));
         }
     }
     Ok((value, len))
@@ -429,6 +431,20 @@ mod tests {
         let (got, len) = read_vint(&mut c, true).unwrap();
         assert_eq!(got as u32, 0x1A45DFA3);
         assert_eq!(len, 4);
+    }
+
+    #[test]
+    fn track_numbers_keep_all_ones_integer_values() {
+        for (bytes, expected) in [(&[0xff][..], 127), (&[0x7f, 0xff][..], 16383)] {
+            assert_eq!(
+                read_vint_integer(&mut Cursor::new(bytes)).unwrap(),
+                (expected, bytes.len())
+            );
+            assert_eq!(
+                read_vint(&mut Cursor::new(bytes), false).unwrap().0,
+                VINT_UNKNOWN_SIZE
+            );
+        }
     }
 
     #[test]

@@ -10891,7 +10891,7 @@ struct KeyFrameHit {
 /// The fixed part of a Block / SimpleBlock body (RFC 9559 §10.1 /
 /// §10.2): track number, timestamp relative to the Cluster, flags.
 fn read_block_head(r: &mut dyn ReadSeek, size: u64) -> Option<(u64, i64, u8)> {
-    let (track, width) = read_vint(r, false).ok()?;
+    let (track, width) = crate::ebml::read_vint_integer(r).ok()?;
     if size < width as u64 + 3 {
         return None;
     }
@@ -13213,7 +13213,7 @@ impl MkvDemuxer {
                     // Block header (RFC 9559 §10.1): track number VINT,
                     // 16-bit timestamp, flags; lacing bits 0x06.
                     let mut cur = std::io::Cursor::new(&head[..]);
-                    let (track, _) = read_vint(&mut cur, false)?;
+                    let (track, _) = crate::ebml::read_vint_integer(&mut cur)?;
                     let at = cur.position() as usize + 3;
                     let (Some(&flags), Some(frame)) = (head.get(at - 1), head.get(at..)) else {
                         continue;
@@ -14171,7 +14171,8 @@ impl MkvDemuxer {
                 "MKV: Block runs past the end of its parent or of the input",
             )));
         }
-        let (track_number, width) = read_vint(&mut *self.input, false).map_err(malformed)?;
+        let (track_number, width) =
+            crate::ebml::read_vint_integer(&mut *self.input).map_err(malformed)?;
         if (width as u64).saturating_add(3) > size {
             // The element is too short to hold a Block head: its
             // contents are malformed, not missing.
