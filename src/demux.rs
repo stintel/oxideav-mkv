@@ -34,7 +34,30 @@ pub fn open(input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> Result<Box<
 /// [`open`] — the trait-returning wrapper is implemented in terms of
 /// this one.
 pub fn open_typed(input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> Result<MkvDemuxer> {
-    open_typed_impl(input, codecs, false)
+    open_typed_impl(input, codecs, false, None)
+}
+
+/// Byte limits applied before buffering encoded playback data.
+#[derive(Clone, Copy)]
+pub struct PacketLimits {
+    /// Maximum CodecPrivate bytes per track.
+    pub codec_private: usize,
+    /// Aggregate compression settings across a track's encoding chain.
+    pub compression_settings: usize,
+    /// Maximum selected payload bytes, including restored lace headers.
+    pub block: usize,
+}
+
+/// Open for encoded packet playback without probing audio packet layouts.
+/// Skip inspection-only Cluster and BlockGroup side data. Return the
+/// timestamps as written, without applying CodecDelay or inferring
+/// per-frame lace offsets from DefaultDuration.
+pub fn open_packets(
+    input: Box<dyn ReadSeek>,
+    codecs: &dyn CodecResolver,
+    limits: PacketLimits,
+) -> Result<MkvDemuxer> {
+    open_typed_impl(input, codecs, false, Some(limits))
 }
 
 /// Damage-tolerant variant of [`open`]. RFC 9559 §26 leaves error handling
@@ -76,17 +99,23 @@ pub fn open_resilient_typed(
     input: Box<dyn ReadSeek>,
     codecs: &dyn CodecResolver,
 ) -> Result<MkvDemuxer> {
-    open_typed_impl(input, codecs, true)
+    open_typed_impl(input, codecs, true, None)
 }
 
 fn open_typed_impl(
     input: Box<dyn ReadSeek>,
     codecs: &dyn CodecResolver,
     resilient: bool,
+    limits: Option<PacketLimits>,
 ) -> Result<MkvDemuxer> {
-    // Every read, seek and position query below goes through a window
-    // of the input held in memory (see `bufio`).
-    let mut input = Box::new(crate::bufio::BufInput::new(input));
+    let probe_layouts = limits.is_none();
+    // A packet reader must decide which payloads to skip before reading
+    // ahead. Keep the buffered window for the normal inspection path.
+    let mut input = Box::new(if probe_layouts {
+        crate::bufio::BufInput::new(input)
+    } else {
+        crate::bufio::BufInput::with_read_ahead(input, false)
+    });
     // Validate EBML header.
     let hdr = read_element_header(&mut *input)?;
     if hdr.id != ids::EBML_HEADER {
@@ -183,7 +212,7 @@ fn open_typed_impl(
         end
     } else {
         let declared_end = segment_data_start.saturating_add(seg.size);
-        if resilient {
+        if resilient || !probe_layouts {
             // A truncated file often keeps its original Segment size —
             // clamp the walk to the bytes that physically exist so the
             // recoverable prefix still demuxes.
@@ -191,6 +220,13 @@ fn open_typed_impl(
             let file_end = input.seek(SeekFrom::End(0))?;
             input.seek(SeekFrom::Start(cur))?;
             if declared_end > file_end {
+                if !resilient {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "MKV: declared Segment extends beyond the end of input",
+                    )
+                    .into());
+                }
                 push_open_damage(
                     &mut damage_events,
                     &mut damage_events_total,
@@ -362,7 +398,7 @@ fn open_typed_impl(
                 }
                 ids::TRACKS => {
                     let end = body_end_known.unwrap_or(segment_data_end);
-                    parse_tracks(&mut *input, end, &mut tracks)?;
+                    parse_tracks(&mut *input, end, &mut tracks, limits)?;
                 }
                 ids::TAGS => {
                     let end = body_end_known.unwrap_or(segment_data_end);
@@ -1252,6 +1288,7 @@ fn open_typed_impl(
         streams,
         track_index_by_number,
         track_number_by_index,
+        last_block_flags: 0,
         segment_data_start,
         segment_data_end,
         cluster_state: ClusterState::Idle,
@@ -1270,6 +1307,7 @@ fn open_typed_impl(
         attachments,
         seek_entries,
         crc_status,
+        limits,
         validated_cluster_starts: std::collections::HashSet::new(),
         track_operations,
         apply_track_operations: false,
@@ -1355,14 +1393,27 @@ fn open_typed_impl(
                 i64::try_from(ns.saturating_add(scale / 2) / scale).unwrap_or(0)
             })
             .collect(),
-        timestamps_as_written: false,
+        track_headers: tracks
+            .into_iter()
+            .map(|t| TrackHeader {
+                number: t.number,
+                track_type: t.track_type,
+                codec_id: t.codec_id_string,
+                codec_private: t.codec_private,
+                pixel_width: t.width,
+                pixel_height: t.height,
+            })
+            .collect(),
+        timestamps_as_written: limits.is_some(),
         seek_precision: SeekPrecision::default(),
         active_streams: None,
         damage_events_total,
         encrypted_bytes_kept: 0,
         crc_bytes_checked: 0,
     };
-    demuxer.layouts_from_first_frames();
+    if probe_layouts {
+        demuxer.layouts_from_first_frames();
+    }
     Ok(demuxer)
 }
 
@@ -8714,14 +8765,19 @@ fn walk_unknown_cluster(r: &mut dyn ReadSeek, end: u64) -> Result<bool> {
     Ok(false)
 }
 
-fn parse_tracks(r: &mut dyn ReadSeek, end: u64, out: &mut Vec<TrackEntry>) -> Result<()> {
+fn parse_tracks(
+    r: &mut dyn ReadSeek,
+    end: u64,
+    out: &mut Vec<TrackEntry>,
+    limits: Option<PacketLimits>,
+) -> Result<()> {
     while r.stream_position()? < end {
         let e = read_element_header(r)?;
         match e.id {
             ids::TRACK_ENTRY => {
                 let body_end = r.stream_position()?.saturating_add(e.size);
                 let mut t = TrackEntry::default();
-                parse_track_entry(r, body_end, &mut t)?;
+                parse_track_entry(r, body_end, &mut t, limits)?;
                 out.push(t);
             }
             _ => skip(r, e.size)?,
@@ -8730,7 +8786,12 @@ fn parse_tracks(r: &mut dyn ReadSeek, end: u64, out: &mut Vec<TrackEntry>) -> Re
     Ok(())
 }
 
-fn parse_track_entry(r: &mut dyn ReadSeek, end: u64, t: &mut TrackEntry) -> Result<()> {
+fn parse_track_entry(
+    r: &mut dyn ReadSeek,
+    end: u64,
+    t: &mut TrackEntry,
+    limits: Option<PacketLimits>,
+) -> Result<()> {
     while r.stream_position()? < end {
         let e = read_element_header(r)?;
         match e.id {
@@ -8738,7 +8799,12 @@ fn parse_track_entry(r: &mut dyn ReadSeek, end: u64, t: &mut TrackEntry) -> Resu
             ids::TRACK_UID => t.uid = read_uint(r, e.size as usize)?,
             ids::TRACK_TYPE => t.track_type = read_uint(r, e.size as usize)?,
             ids::CODEC_ID => t.codec_id_string = read_string(r, e.size as usize)?,
-            ids::CODEC_PRIVATE => t.codec_private = read_bytes(r, e.size as usize)?,
+            ids::CODEC_PRIVATE => {
+                if limits.is_some_and(|l| e.size > l.codec_private as u64) {
+                    return Err(Error::invalid("MKV: CodecPrivate exceeds playback limit"));
+                }
+                t.codec_private = read_bytes(r, e.size as usize)?;
+            }
             ids::LANGUAGE => t.language = Some(read_string(r, e.size as usize)?),
             // Track identity strings (RFC 9559 §5.1.4.1.18 / .20 / .23). `Name`
             // and `CodecName` are utf-8; `LanguageBCP47` is an ASCII `string`.
@@ -8782,7 +8848,8 @@ fn parse_track_entry(r: &mut dyn ReadSeek, end: u64, t: &mut TrackEntry) -> Resu
             }
             ids::CONTENT_ENCODINGS => {
                 let body_end = r.stream_position()?.saturating_add(e.size);
-                t.content_encodings = Some(parse_content_encodings(r, body_end)?);
+                let budget = limits.map(|limits| limits.compression_settings as u64);
+                t.content_encodings = Some(parse_content_encodings(r, body_end, budget)?);
             }
             ids::BLOCK_ADDITION_MAPPING => {
                 let body_end = r.stream_position()?.saturating_add(e.size);
@@ -8931,14 +8998,18 @@ fn parse_track_entry(r: &mut dyn ReadSeek, end: u64, t: &mut TrackEntry) -> Resu
 ///
 /// Parse-only: the compression/encryption *settings* are surfaced, but no
 /// frame is ever decompressed or decrypted here.
-fn parse_content_encodings(r: &mut dyn ReadSeek, end: u64) -> Result<ContentEncodings> {
+fn parse_content_encodings(
+    r: &mut dyn ReadSeek,
+    end: u64,
+    mut budget: Option<u64>,
+) -> Result<ContentEncodings> {
     let mut encodings: Vec<ContentEncoding> = Vec::new();
     while r.stream_position()? < end {
         let e = read_element_header(r)?;
         match e.id {
             ids::CONTENT_ENCODING => {
                 let body_end = r.stream_position()?.saturating_add(e.size);
-                encodings.push(parse_content_encoding(r, body_end)?);
+                encodings.push(parse_content_encoding(r, body_end, &mut budget)?);
             }
             _ => skip(r, e.size)?,
         }
@@ -8958,7 +9029,11 @@ fn parse_content_encodings(r: &mut dyn ReadSeek, end: u64) -> Result<ContentEnco
 /// matching child be present and the other absent, but we tolerate either
 /// by keying off the type and defaulting a missing compression to zlib /
 /// missing encryption to "not encrypted" per the element defaults.
-fn parse_content_encoding(r: &mut dyn ReadSeek, end: u64) -> Result<ContentEncoding> {
+fn parse_content_encoding(
+    r: &mut dyn ReadSeek,
+    end: u64,
+    budget: &mut Option<u64>,
+) -> Result<ContentEncoding> {
     let mut order: u64 = 0; // §5.1.4.1.31.2 default
     let mut scope: u64 = ids::CONTENT_ENCODING_SCOPE_BLOCK; // §5.1.4.1.31.3 default 0x1
     let mut enc_type: u64 = ids::CONTENT_ENCODING_TYPE_COMPRESSION; // §5.1.4.1.31.4 default 0
@@ -8972,7 +9047,7 @@ fn parse_content_encoding(r: &mut dyn ReadSeek, end: u64) -> Result<ContentEncod
             ids::CONTENT_ENCODING_TYPE => enc_type = read_uint(r, e.size as usize)?,
             ids::CONTENT_COMPRESSION => {
                 let body_end = r.stream_position()?.saturating_add(e.size);
-                comp = Some(parse_content_compression(r, body_end)?);
+                comp = Some(parse_content_compression(r, body_end, budget)?);
             }
             ids::CONTENT_ENCRYPTION => {
                 let body_end = r.stream_position()?.saturating_add(e.size);
@@ -9012,14 +9087,25 @@ fn parse_content_encoding(r: &mut dyn ReadSeek, end: u64) -> Result<ContentEncod
 
 /// Parse a `ContentCompression` master (RFC 9559 §5.1.4.1.31.5) into
 /// `(ContentCompAlgo, ContentCompSettings)`.
-fn parse_content_compression(r: &mut dyn ReadSeek, end: u64) -> Result<(u64, Vec<u8>)> {
+fn parse_content_compression(
+    r: &mut dyn ReadSeek,
+    end: u64,
+    budget: &mut Option<u64>,
+) -> Result<(u64, Vec<u8>)> {
     let mut algo: u64 = ids::CONTENT_COMP_ALGO_ZLIB; // §5.1.4.1.31.6 default 0
     let mut settings: Vec<u8> = Vec::new();
     while r.stream_position()? < end {
         let e = read_element_header(r)?;
         match e.id {
             ids::CONTENT_COMP_ALGO => algo = read_uint(r, e.size as usize)?,
-            ids::CONTENT_COMP_SETTINGS => settings = read_bytes(r, e.size as usize)?,
+            ids::CONTENT_COMP_SETTINGS => {
+                if let Some(remaining) = budget {
+                    *remaining = remaining.checked_sub(e.size).ok_or_else(|| {
+                        Error::invalid("MKV: ContentCompSettings exceed playback limit")
+                    })?;
+                }
+                settings = read_bytes(r, e.size as usize)?;
+            }
             _ => skip(r, e.size)?,
         }
     }
@@ -9647,12 +9733,24 @@ enum ClusterState {
 ///   reclaimed Appendix-A children). Same sharing rule.
 struct QueuedPacket {
     packet: Packet,
+    block_flags: u8,
     additions: Option<std::sync::Arc<Vec<BlockAddition>>>,
     meta: Option<std::sync::Arc<BlockGroupMeta>>,
     /// `Some` when the packet was synthesised by TrackOperation
     /// application (RFC 9559 §18.8) rather than read from its own track's
     /// Block — see [`MkvDemuxer::virtual_packet_origin`].
     origin: Option<VirtualPacketOrigin>,
+}
+
+/// Original TrackEntry values, before codec mapping or extradata conversion.
+#[derive(Debug)]
+pub struct TrackHeader {
+    pub number: u64,
+    pub track_type: u64,
+    pub codec_id: String,
+    pub codec_private: Vec<u8>,
+    pub pixel_width: u64,
+    pub pixel_height: u64,
 }
 
 /// Matroska / WebM demuxer.
@@ -9670,6 +9768,8 @@ pub struct MkvDemuxer {
     track_index_by_number: std::collections::HashMap<u64, u32>,
     /// Reverse of `track_index_by_number`: stream index → MKV TrackNumber.
     track_number_by_index: Vec<u64>,
+    track_headers: Vec<TrackHeader>,
+    last_block_flags: u8,
     /// Byte offset of the Segment payload start (immediately after the
     /// Segment element's header). Cue `cluster_offset` values are relative
     /// to this position.
@@ -9740,6 +9840,7 @@ pub struct MkvDemuxer {
     /// Cluster more than once). Membership keyed by the absolute file
     /// offset of the Cluster's *body* (the byte after its id+size header).
     validated_cluster_starts: std::collections::HashSet<u64>,
+    limits: Option<PacketLimits>,
     /// Per-stream `TrackOperation` (RFC 9559 §5.1.4.1.30), indexed by
     /// stream index. `None` for tracks that aren't virtual tracks — see
     /// [`MkvDemuxer::track_operations`].
@@ -10174,60 +10275,7 @@ impl Demuxer for MkvDemuxer {
     }
 
     fn next_packet(&mut self) -> Result<Packet> {
-        loop {
-            if let Some(q) = self.out_queue.pop_front() {
-                // Keep the Block's `BlockAdditions` (RFC 9559 §5.1.3.5.2)
-                // and the `BlockGroup` meta children (§5.1.3.5.4..§5.1.3.5.7)
-                // reachable through `block_additions()` / `block_group_meta()`
-                // until the next packet is returned (or a seek invalidates
-                // them).
-                self.last_block_additions = q.additions;
-                self.last_block_group_meta = q.meta;
-                self.last_virtual_origin = q.origin;
-                let mut packet = q.packet;
-                let delay = self.codec_delay_of(packet.stream_index);
-                if delay != 0 {
-                    packet.pts = packet.pts.map(|t| t.saturating_sub(delay));
-                    packet.dts = packet.dts.map(|t| t.saturating_sub(delay));
-                }
-                return Ok(packet);
-            }
-            let before = self
-                .input
-                .stream_position()
-                .unwrap_or(self.segment_data_end);
-            match self.advance() {
-                Ok(()) => {
-                    self.incomplete_tail = None;
-                }
-                // `Error::Eof` is `advance`'s clean end-of-Segment signal,
-                // not damage — always propagate.
-                Err(Error::Eof) => return Err(Error::Eof),
-                Err(e) => {
-                    if !self.resilient {
-                        // A file that is still being written (unknown-size
-                        // Segment or Cluster, RFC 9559 §23.2) ends wherever
-                        // the writer has got to — usually inside an
-                        // element. That is the end of the data *so far*,
-                        // not damage: step back to the start of the
-                        // unfinished element and report a clean end. A
-                        // later call re-reads it, so a reader following a
-                        // growing file picks up where it stopped.
-                        if self.live_shape() && is_short_read(&e) {
-                            self.input.seek(SeekFrom::Start(before))?;
-                            self.incomplete_tail = Some(before);
-                            return Err(Error::Eof);
-                        }
-                        return Err(e);
-                    }
-                    // Damaged Cluster stream — resynchronise on the next
-                    // Top-Level element (RFC 9559 §5.1.3.2 anticipates
-                    // Cluster-level resynchronisation of damaged streams)
-                    // and keep going. Unrecoverable → clean Eof.
-                    self.resync_cluster_stream(before)?;
-                }
-            }
-        }
+        self.next_packet_with_payload_filter(&mut Vec::new(), |_, _| true)
     }
 
     fn metadata(&self) -> &[(String, String)] {
@@ -10268,6 +10316,118 @@ impl Demuxer for MkvDemuxer {
             SeekPrecision::KeyFrame => self.refine_to_key_frame(stream_index, pts, landed),
         };
         Ok(landed.saturating_sub(delay))
+    }
+}
+
+impl MkvDemuxer {
+    /// Raw headers in stream order, including tracks with unknown codecs.
+    pub fn track_headers(&self) -> &[TrackHeader] {
+        &self.track_headers
+    }
+
+    /// Nanoseconds per Segment tick.
+    pub fn timestamp_scale_ns(&self) -> u64 {
+        self.timecode_scale_ns
+    }
+
+    /// Raw flags for the Block that produced the last returned packet.
+    pub fn last_block_flags(&self) -> u8 {
+        self.last_block_flags
+    }
+
+    /// Restart at the first Cluster, even for an unindexed Segment.
+    pub fn rewind_packets(&mut self) -> Result<()> {
+        self.return_to_first_segment();
+        self.input.seek(SeekFrom::Start(
+            self.first_cluster_offset.unwrap_or(self.segment_data_end),
+        ))?;
+        self.reset_after_seek();
+        Ok(())
+    }
+
+    /// Seek an encoded stream using its cues or, if that stream is not
+    /// indexed, by locating the preceding Cluster.
+    pub fn seek_packets(&mut self, stream_index: u32, pts: i64) -> Result<i64> {
+        self.return_to_first_segment();
+        let track = self
+            .track_number_by_index
+            .get(stream_index as usize)
+            .ok_or_else(|| Error::invalid("MKV: invalid seek stream index"))?;
+        if self
+            .cues
+            .binary_search_by_key(track, |cue| cue.track)
+            .is_ok()
+        {
+            self.seek_by_index(stream_index, pts)
+        } else {
+            self.seek_cueless(stream_index, pts)
+        }
+    }
+
+    /// Return the next packet, seeking past frame contents for unselected
+    /// streams. Skipped Blocks produce one empty packet carrying their
+    /// stream, timestamp, and flags, regardless of lacing. If possible,
+    /// an accepted Block is read into the caller's recycled allocation.
+    pub fn next_packet_with_payload_filter(
+        &mut self,
+        recycle: &mut Vec<u8>,
+        mut retain: impl FnMut(u32, i64) -> bool,
+    ) -> Result<Packet> {
+        loop {
+            if let Some(q) = self.out_queue.pop_front() {
+                // Keep the Block's `BlockAdditions` (RFC 9559 §5.1.3.5.2)
+                // and the `BlockGroup` meta children (§5.1.3.5.4..§5.1.3.5.7)
+                // reachable through `block_additions()` / `block_group_meta()`
+                // until the next packet is returned (or a seek invalidates
+                // them).
+                self.last_block_additions = q.additions;
+                self.last_block_group_meta = q.meta;
+                self.last_virtual_origin = q.origin;
+                self.last_block_flags = q.block_flags;
+                let mut packet = q.packet;
+                let delay = self.codec_delay_of(packet.stream_index);
+                if delay != 0 {
+                    packet.pts = packet.pts.map(|t| t.saturating_sub(delay));
+                    packet.dts = packet.dts.map(|t| t.saturating_sub(delay));
+                }
+                return Ok(packet);
+            }
+            let before = self
+                .input
+                .stream_position()
+                .unwrap_or(self.segment_data_end);
+            match self.advance(recycle, &mut retain) {
+                Ok(()) => {
+                    self.incomplete_tail = None;
+                }
+                // `Error::Eof` is `advance`'s clean end-of-Segment signal,
+                // not damage — always propagate.
+                Err(Error::Eof) => return Err(Error::Eof),
+                Err(e) => {
+                    if !self.resilient {
+                        // A file that is still being written (unknown-size
+                        // Segment or Cluster, RFC 9559 §23.2) ends wherever
+                        // the writer has got to — usually inside an
+                        // element. That is the end of the data *so far*,
+                        // not damage: step back to the start of the
+                        // unfinished element and report a clean end. A
+                        // later call re-reads it, so a reader following a
+                        // growing file picks up where it stopped.
+                        if self.live_shape() && is_short_read(&e) {
+                            self.input.seek(SeekFrom::Start(before))?;
+                            self.incomplete_tail = Some(before);
+                            return Err(Error::Eof);
+                        }
+                        return Err(e);
+                    }
+                    // Damaged Cluster stream — resynchronise on the next
+                    // Top-Level element (RFC 9559 §5.1.3.2 anticipates
+                    // Cluster-level resynchronisation of damaged streams)
+                    // and keep going. Unrecoverable → clean Eof.
+                    self.resync_cluster_stream(before)?;
+                }
+            }
+        }
     }
 }
 
@@ -11505,7 +11665,8 @@ impl MkvDemuxer {
     /// forward seek that revisits the same Cluster reuses the existing
     /// row instead of pushing a duplicate.
     fn register_cluster_record(&mut self, body_start: u64) {
-        if self.cluster_record_by_offset.contains_key(&body_start)
+        if self.limits.is_some()
+            || self.cluster_record_by_offset.contains_key(&body_start)
             || self.cluster_records.len() >= MAX_CLUSTER_RECORDS
         {
             return;
@@ -12650,7 +12811,8 @@ impl MkvDemuxer {
         body_end: u64,
         is_unknown_size: bool,
     ) -> Result<()> {
-        if body_end <= body_start {
+        // Packet-only readers never consume CRC diagnostics.
+        if self.limits.is_some() || body_end <= body_start {
             return Ok(());
         }
         // An unknown-size Cluster body extends until a sibling Segment-
@@ -13276,6 +13438,7 @@ impl MkvDemuxer {
         self.last_block_additions = None;
         self.last_block_group_meta = None;
         self.last_virtual_origin = None;
+        self.last_block_flags = 0;
     }
 
     /// Which strategy the most recent successful [`Demuxer::seek_to`]
@@ -13674,7 +13837,7 @@ impl MkvDemuxer {
     fn apply_chained_tracks(&mut self, size: u64) -> Result<()> {
         let end = self.input.stream_position()?.saturating_add(size);
         let mut tracks: Vec<TrackEntry> = Vec::new();
-        parse_tracks(&mut *self.input, end, &mut tracks)?;
+        parse_tracks(&mut *self.input, end, &mut tracks, self.limits)?;
         self.input.seek(SeekFrom::Start(end))?;
         let n = self.streams.len();
         let mut taken = vec![false; n];
@@ -13763,7 +13926,11 @@ impl MkvDemuxer {
         Ok(())
     }
 
-    fn advance(&mut self) -> Result<()> {
+    fn advance(
+        &mut self,
+        recycle: &mut Vec<u8>,
+        retain: &mut dyn FnMut(u32, i64) -> bool,
+    ) -> Result<()> {
         match self.cluster_state {
             ClusterState::Idle => {
                 let pos = self.input.stream_position()?;
@@ -13942,6 +14109,17 @@ impl MkvDemuxer {
                         let v = read_uint(&mut *self.input, e.size as usize)?;
                         self.set_cluster_prev_size(body_start, v);
                     }
+                    ids::SILENT_TRACKS | ids::ENCRYPTED_BLOCK if self.limits.is_some() => {
+                        let end = self
+                            .input
+                            .stream_position()?
+                            .checked_add(e.size)
+                            .filter(|&end| end <= body_end)
+                            .ok_or_else(|| {
+                                Error::invalid("MKV: side data exceeds Cluster bounds")
+                            })?;
+                        self.input.seek(SeekFrom::Start(end))?;
+                    }
                     ids::SILENT_TRACKS => {
                         // RFC 9559 Appendix A.1 — master listing the track
                         // numbers (A.2 SilentTrackNumber) not used in this
@@ -13972,18 +14150,20 @@ impl MkvDemuxer {
                         // A SimpleBlock never carries BlockAdditions or
                         // the BlockGroup meta children (RFC 9559
                         // §5.1.3.5.2).
-                        let queued = match self.read_block(e.size, limit) {
-                            Ok(Some(block)) => self.queue_block_packets_with(
-                                block,
-                                cluster_timecode,
-                                false,
-                                None,
-                                None,
-                                None,
-                            ),
-                            Ok(None) => Ok(()),
-                            Err(err) => Err(err),
-                        };
+                        let queued =
+                            match self.read_block(e.size, limit, cluster_timecode, recycle, retain)
+                            {
+                                Ok(Some(block)) => self.queue_block_packets_with(
+                                    block,
+                                    cluster_timecode,
+                                    false,
+                                    None,
+                                    None,
+                                    None,
+                                ),
+                                Ok(None) => Ok(()),
+                                Err(err) => Err(err),
+                            };
                         if let Err(err) = queued {
                             // Bytes that are not there (yet), or a Block
                             // declared past the end of its Cluster, are
@@ -14005,7 +14185,9 @@ impl MkvDemuxer {
                     }
                     ids::BLOCK_GROUP => {
                         let bg_end = self.input.stream_position()?.saturating_add(e.size);
-                        if let Err(err) = self.parse_block_group(bg_end, cluster_timecode) {
+                        if let Err(err) =
+                            self.parse_block_group(bg_end, cluster_timecode, recycle, retain)
+                        {
                             // Same as above, when the BlockGroup lies
                             // wholly inside the Cluster and the input.
                             if !self.resilient
@@ -14073,7 +14255,13 @@ impl MkvDemuxer {
         Ok(())
     }
 
-    fn parse_block_group(&mut self, end: u64, cluster_timecode: i64) -> Result<()> {
+    fn parse_block_group(
+        &mut self,
+        end: u64,
+        cluster_timecode: i64,
+        recycle: &mut Vec<u8>,
+        retain: &mut dyn FnMut(u32, i64) -> bool,
+    ) -> Result<()> {
         let mut block: Option<BlockRead> = None;
         let mut duration: Option<i64> = None;
         let mut is_keyframe = true;
@@ -14081,10 +14269,25 @@ impl MkvDemuxer {
         let mut meta = BlockGroupMeta::default();
         while self.input.stream_position()? < end {
             let e = read_element_header(&mut *self.input)?;
+            // Side data may precede the Block itself, so skip it even before
+            // we know which track the group belongs to. ReferenceBlock's
+            // presence alone determines whether this is a random-access point.
+            if self.limits.is_some() && !matches!(e.id, ids::BLOCK | ids::BLOCK_DURATION) {
+                is_keyframe &= e.id != ids::REFERENCE_BLOCK;
+                let next = self
+                    .input
+                    .stream_position()?
+                    .checked_add(e.size)
+                    .filter(|&next| next <= end)
+                    .ok_or_else(|| Error::invalid("MKV: side data exceeds BlockGroup bounds"))?;
+                self.input.seek(SeekFrom::Start(next))?;
+                continue;
+            }
             match e.id {
                 ids::BLOCK => {
                     let block_end = self.input.stream_position()?.saturating_add(e.size);
-                    block = self.read_block(e.size, Some(end))?;
+                    block =
+                        self.read_block(e.size, Some(end), cluster_timecode, recycle, retain)?;
                     self.input.seek(SeekFrom::Start(block_end))?;
                 }
                 ids::BLOCK_DURATION => {
@@ -14176,7 +14379,14 @@ impl MkvDemuxer {
     /// it is refused before anything is read or skipped, so a forged
     /// size can neither swallow the elements that follow as payload nor
     /// park the reader beyond them.
-    fn read_block(&mut self, size: u64, limit: Option<u64>) -> Result<Option<BlockRead>> {
+    fn read_block(
+        &mut self,
+        size: u64,
+        limit: Option<u64>,
+        cluster_timecode: i64,
+        recycle: &mut Vec<u8>,
+        retain: &mut dyn FnMut(u32, i64) -> bool,
+    ) -> Result<Option<BlockRead>> {
         let start = self.input.stream_position()?;
         let end = start.saturating_add(size);
         if limit.is_some_and(|l| end > l) || !self.input.has_bytes_to(end)? {
@@ -14203,10 +14413,29 @@ impl MkvDemuxer {
                 return Ok(None);
             }
         };
-        let body = self.input.read_vec(size - width as u64 - 3)?;
+        let timecode_offset = i16::from_be_bytes([rest[0], rest[1]]) as i64;
+        let retained = retain(stream_idx, cluster_timecode.saturating_add(timecode_offset));
+        let body = if retained {
+            let remaining = size - width as u64 - 3;
+            if self.limits.is_some_and(|l| remaining > l.block as u64) {
+                return Err(Error::invalid("MKV: selected block exceeds playback limit"));
+            }
+            if recycle.capacity() as u64 >= remaining {
+                let mut bytes = std::mem::take(recycle);
+                bytes.resize(remaining as usize, 0);
+                self.input.read_exact(&mut bytes)?;
+                bytes
+            } else {
+                self.input.read_vec(remaining)?
+            }
+        } else {
+            self.input.seek(SeekFrom::Start(end))?;
+            Vec::new()
+        };
         Ok(Some(BlockRead {
             stream_idx,
-            timecode_offset: i16::from_be_bytes([rest[0], rest[1]]) as i64,
+            timecode_offset,
+            retained,
             flags: rest[2],
             body,
         }))
@@ -14244,6 +14473,7 @@ impl MkvDemuxer {
         meta: Option<std::sync::Arc<BlockGroupMeta>>,
     ) -> Result<()> {
         let BlockRead {
+            retained,
             stream_idx,
             timecode_offset,
             flags,
@@ -14254,7 +14484,7 @@ impl MkvDemuxer {
         // keyframe flag as written. A Block inside a BlockGroup has no
         // such bit; its caller passes `default_keyframe` (cleared by a
         // `ReferenceBlock`).
-        let lacing = (flags >> 1) & 0x03;
+        let lacing = if retained { (flags >> 1) & 0x03 } else { 0 };
         // On a track whose every frame is a random access point (§10:
         // audio and subtitles) the packet is a key frame whatever the
         // file says — writers exist that leave the bit clear there.
@@ -14272,6 +14502,28 @@ impl MkvDemuxer {
         // A Cluster Timestamp is an unsigned 64-bit count on disk; the
         // sum is kept inside `i64` whatever the file claims.
         let pts_base = cluster_timecode.saturating_add(timecode_offset);
+        if retained && let Some(limits) = self.limits {
+            let prefix = self
+                .header_strip_prefixes
+                .get(stream_idx as usize)
+                .map_or(0, Vec::len);
+            let mut budget = limits.block;
+            let mut account = |frame: &[u8]| -> Result<()> {
+                budget = budget
+                    .checked_sub(frame.len())
+                    .and_then(|n| n.checked_sub(prefix))
+                    .ok_or_else(|| Error::invalid("MKV: restored block exceeds playback limit"))?;
+                Ok(())
+            };
+            match &frames {
+                Frames::One(f) => account(f)?,
+                Frames::Many(list) => {
+                    for frame in list {
+                        account(frame)?;
+                    }
+                }
+            }
+        }
         let n_frames = frames.len() as i64;
         // Frame duration in this Segment's ticks: the Block's own
         // `BlockDuration` split over its frames when it has one, else the
@@ -14280,6 +14532,9 @@ impl MkvDemuxer {
         // timestamps the Block does not carry (§10.3.5: the frames are
         // contiguous).
         let per_frame = explicit_duration.map(|d| d / n_frames.max(1)).or_else(|| {
+            if self.limits.is_some() {
+                return None;
+            }
             let ns = (*self.default_duration_ns.get(stream_idx as usize)?)?;
             let scale = self
                 .chain
@@ -14322,7 +14577,13 @@ impl MkvDemuxer {
             }
         };
         let emit = |d: &mut Self, i: usize, f: Vec<u8>| {
-            let pts = pts_base.saturating_add(lace_offset(i));
+            // Packet readers pace audio themselves. Only an explicit
+            // BlockDuration advances the timestamp within a lace.
+            let pts = if d.limits.is_some() {
+                pts_base.saturating_add(per_frame.unwrap_or(0).saturating_mul(i as i64))
+            } else {
+                pts_base.saturating_add(lace_offset(i))
+            };
             // A chained Segment's ticks go onto the first Segment's
             // timeline and scale.
             let (pts, per_frame) = match chain {
@@ -14344,7 +14605,9 @@ impl MkvDemuxer {
                 .get(stream_idx as usize)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let frame_bytes = if strip_prefix.is_empty() {
+            let frame_bytes = if !retained {
+                f
+            } else if strip_prefix.is_empty() {
                 if d.prores_streams.get(stream_idx as usize) == Some(&true) {
                     crate::codec_id::prores_frame_from_block(f)
                 } else {
@@ -14388,6 +14651,7 @@ impl MkvDemuxer {
             };
             if consumers.is_empty() {
                 d.out_queue.push_back(QueuedPacket {
+                    block_flags: flags,
                     packet: pkt,
                     additions: additions.clone(),
                     meta: meta.clone(),
@@ -14401,6 +14665,7 @@ impl MkvDemuxer {
                     let mut vp = pkt.clone();
                     vp.stream_index = origin.virtual_stream;
                     QueuedPacket {
+                        block_flags: flags,
                         packet: vp,
                         additions: additions.clone(),
                         meta: meta.clone(),
@@ -14409,6 +14674,7 @@ impl MkvDemuxer {
                 })
                 .collect();
             d.out_queue.push_back(QueuedPacket {
+                block_flags: flags,
                 packet: pkt,
                 additions: additions.clone(),
                 meta: meta.clone(),
@@ -14450,6 +14716,7 @@ fn malformed(e: Error) -> Error {
 /// A Block / SimpleBlock as read from the input: the stream it belongs
 /// to, the fixed head, and the data after it (the frame, or the lace).
 struct BlockRead {
+    retained: bool,
     stream_idx: u32,
     timecode_offset: i64,
     flags: u8,

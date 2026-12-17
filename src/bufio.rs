@@ -49,13 +49,19 @@ pub(crate) struct BufInput {
 }
 
 impl BufInput {
-    pub(crate) fn new(mut inner: Box<dyn ReadSeek>) -> Self {
+    pub(crate) fn new(inner: Box<dyn ReadSeek>) -> Self {
+        Self::with_read_ahead(inner, true)
+    }
+
+    /// Packet readers must be able to skip payloads before any bytes
+    /// are fetched from the underlying range reader.
+    pub(crate) fn with_read_ahead(mut inner: Box<dyn ReadSeek>, enabled: bool) -> Self {
         // The logical position starts where the reader was handed over
         // (not necessarily its start).
         let at = inner.stream_position().ok();
         Self {
             inner,
-            buf: vec![0u8; INPUT_WINDOW].into_boxed_slice(),
+            buf: vec![0u8; if enabled { INPUT_WINDOW } else { 0 }].into_boxed_slice(),
             start: 0,
             len: 0,
             pos: at.unwrap_or(0),
@@ -164,7 +170,7 @@ impl Read for BufInput {
             return Ok(n);
         }
         let sequential = self.sync_inner()?;
-        if out.len() >= INPUT_WINDOW {
+        if out.len() >= self.buf.len() {
             // A payload-sized read: no point passing it through the
             // window.
             let n = self.inner.read(out)?;

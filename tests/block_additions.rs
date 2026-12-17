@@ -320,3 +320,40 @@ fn max_block_addition_id_surfaces_with_default_materialised() {
     let absent = open(build_segment(None, &[simple_block(0, &[0x20])]));
     assert_eq!(absent.max_block_addition_id(0), Some(0));
 }
+
+#[test]
+fn packet_reader_skips_unselected_laces_and_reuses_the_buffer() {
+    let group = block_group(
+        &block_xiph_two_frames(3, &[1, 2], &[3, 4]),
+        &[block_more(None, Some(&[9; 32]))],
+    );
+    let input = build_segment(Some(1), &[group, simple_block(5, &[6, 7])]);
+    let mut demux = oxideav_mkv::demux::open_packets(
+        Box::new(Cursor::new(input)),
+        &oxideav_core::NullCodecResolver,
+        oxideav_mkv::demux::PacketLimits {
+            codec_private: 1024,
+            compression_settings: 1024,
+            block: 2,
+        },
+    )
+    .unwrap();
+    assert_eq!(demux.track_headers()[0].number, 1);
+    let mut recycle = Vec::with_capacity(16);
+    let allocation = recycle.as_ptr();
+    let skipped = demux
+        .next_packet_with_payload_filter(&mut recycle, |_, pts| pts == 5)
+        .unwrap();
+    assert_eq!(skipped.pts, Some(3));
+    assert!(skipped.data.is_empty());
+    assert!(demux.block_additions().is_empty());
+    let selected = demux
+        .next_packet_with_payload_filter(&mut recycle, |_, pts| pts == 5)
+        .unwrap();
+    assert_eq!(selected.data, [6, 7]);
+    assert_eq!(selected.data.as_ptr(), allocation);
+    assert_eq!(demux.last_block_flags(), 0x80);
+    demux.rewind_packets().unwrap();
+    assert_eq!(demux.last_block_flags(), 0);
+    assert!(demux.next_packet().is_err());
+}
